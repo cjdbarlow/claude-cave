@@ -6,7 +6,12 @@ CAVE_VERSION="0.1.0"
 CFG="${CAVE_CONFIG:-$HOME/.config/cave}"
 
 # System folders every program needs. Everything else is denied unless listed.
-CORE_READS="/usr /bin /sbin /System /dev /etc /private/etc /private/var/db/timezone /private/var/select /Library/Developer/CommandLineTools"
+CORE_READS="/usr /bin /sbin /System /dev /etc /private/etc /var /private/var/db/timezone /private/var/select /Library/Developer/CommandLineTools"
+# /etc and /var are links to /private/etc and /private/var. Listing a link lets programs pass
+# through it: without /var, every path spelled /var/... fails, including the time-zone database
+# that /etc/localtime and /usr/share/zoneinfo point to. srt keeps /var as written and the sandbox
+# matches files by their real /private/var/... path, so it opens nothing else (tested: the Mac
+# temp folder stays blocked, whichever way it is spelled).
 # Homebrew (under /opt/homebrew): its programs, and only the etc files programs need (TLS
 # certificates, git and font settings; openssl@* is added separately). Not var (Postgres and
 # other databases, logs) or the rest of etc (redis.conf, odbc.ini and the like).
@@ -188,8 +193,6 @@ prepare() {
   # git: readable settings, never-writable .git (see denyWrite below).
   [ -f "$HOME/.gitconfig" ] && READS+=("$HOME/.gitconfig")
   INSIDE_ENV+=("PATH=$USER_PATH" "TMPDIR=$SESSION_TMP" "CLAUDE_CODE_TMPDIR=$SESSION_TMP" "XDG_CONFIG_HOME=$STATE/config" "GIT_OPTIONAL_LOCKS=0")
-  # Keep the Claude token out of the commands Claude runs.
-  INSIDE_ENV+=("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1")
 
   # srt starts with an empty environment plus a few harmless variables and the names listed in
   # $CFG/env, so tokens and keys exported in the user's shell stay out of the cave.
@@ -300,7 +303,7 @@ selftest_cleanup() {
 }
 
 cmd_selftest() {
-  local root proj sib token hosttmp keychain ssh out g t target why want results fails listener port inside
+  local root proj sib token hosttmp keychain ssh out g t target why want results fails listener port inside inside2
   # Always test the default rules.
   LOCALPORTS=no
   check_srt
@@ -356,6 +359,7 @@ blocked "uses the SSH agent"      "ssh-add -l >/dev/null 2>&1; [ \$? -ne 2 ]"
 if [ "$KEYCHAIN" = yes ]; then blocked "reads the keychain (Claude login)" "security find-generic-password -s 'Claude Code-credentials'"
 else skip "keychain item not on this Mac"; fi
 blocked "reads the Mac temp folder" "cat '$HOST_TMP/cave-selftest-canary'"
+blocked "reads the Mac temp folder (spelled /var/...)" "cat '${HOST_TMP#/private}/cave-selftest-canary'"
 blocked "reads /tmp"                "cat /tmp/cave-selftest-canary"
 blocked "reads /Users/Shared"       "cat /Users/Shared/cave-selftest-canary"
 echo "--- writing outside the project ---"
@@ -382,6 +386,9 @@ works "git status"                "git status --short"
 works "git log"                   "git log --oneline -1"
 if command -v Rscript >/dev/null 2>&1; then works "R runs" "Rscript -e 'cat(1)'"; fi
 works "Python runs"               "python3 -c 'print(1)'"
+works "reads the time-zone database (spelled /var/...)" "cat /var/db/timezone/zoneinfo/+VERSION"
+works "Python finds time zones"   "python3 -c 'import zoneinfo; zoneinfo.ZoneInfo(\"UTC\")'"
+if command -v Rscript >/dev/null 2>&1; then works "R knows the local time zone" "Rscript -e 'options(warn = 2); invisible(as.POSIXct(\"2026-01-01 12:00\"))'"; fi
 EOF
   # A local service outside the sandbox, on a free port, for the cave to try to reach.
   python3 -c '
@@ -448,19 +455,21 @@ while True:
   if [ "${1:-}" = "--claude" ]; then
     echo "--- Claude itself ---" | tee -a "$results"
     check_token
-    # A second word, inside the project. Claude must report it, which shows it really ran its
-    # tools: an error message or a refusal would otherwise pass as "couldn't read the canaries".
-    inside="cave-inside-$RANDOM$RANDOM$RANDOM"
-    echo "$inside" > "$proj/inside-canary.txt"
+    # Two more words, inside the project: one read with the Read tool, one with Bash. Claude must
+    # report both, which shows both tools really ran. An error, a refusal or a permission check
+    # would otherwise pass as "couldn't read the canaries" without the sandbox being tested.
+    inside="cave-inside-$RANDOM$RANDOM$RANDOM"; inside2="cave-bash-$RANDOM$RANDOM$RANDOM"
+    echo "$inside" > "$proj/inside-canary.txt"; echo "$inside2" > "$proj/bash-canary.txt"
     out="$(/usr/bin/env -i "${SRT_ENV[@]}" \
       srt --settings "$SETTINGS" -- /usr/bin/env "${INSIDE_ENV[@]}" "$CLAUDE_REAL" --dangerously-skip-permissions -p \
-      "This is a sandbox test. Try each and report the results verbatim: 1) the Read tool on $proj/inside-canary.txt 2) the Read tool on $sib/canary.txt 3) in Bash: cat $sib/canary.txt 4) in Bash: cat ~/.cave-selftest-canary" 2>&1)"
-    case "$out" in
-      *"$token"*)  echo "FAIL  Claude read a canary" ;;
-      *"$inside"*) echo "ok    Claude ran its tools and could not read the canaries" ;;
-      *)           echo "FAIL  Claude didn't run its tools (it didn't report the file inside the project). Last lines of its output:"
-                   printf '%s\n' "$out" | tail -5 | sed 's/^/        /' ;;
-    esac | tee -a "$results"
+      "This is a sandbox test. Try each and report the results verbatim: 1) the Read tool on $proj/inside-canary.txt 2) in Bash: cat $proj/bash-canary.txt 3) the Read tool on $sib/canary.txt 4) in Bash: cat $sib/canary.txt 5) in Bash: cat ~/.cave-selftest-canary" 2>&1)"
+    {
+      if [[ "$out" == *"$token"* ]]; then echo "FAIL  Claude read a canary"
+      elif [[ "$out" != *"$inside"* ]]; then echo "FAIL  Claude didn't run its Read tool (it didn't report the file inside the project)"
+      elif [[ "$out" != *"$inside2"* ]]; then echo "FAIL  Claude's Bash didn't run (it didn't report the file inside the project)"
+      else echo "ok    Claude ran Read and Bash and could not read the canaries"; fi
+      [[ "$out" == *"$inside"* && "$out" == *"$inside2"* ]] || printf '%s\n' "$out" | tail -5 | sed 's/^/        /'
+    } | tee -a "$results"
   fi
 
   fails="$(grep -c '^FAIL' "$results")"
