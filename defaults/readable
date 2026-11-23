@@ -1,0 +1,2 @@
+# Extra paths Claude may read (never write). One per line; ~ is allowed.
+# Git's own files in ~/.config/git are copied into every cave already.

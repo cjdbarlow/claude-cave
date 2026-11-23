@@ -1,0 +1,488 @@
+#!/bin/bash
+# Claude cave: run Claude Code sandboxed to the current folder (macOS).
+# Written for the bash 3.2 that ships with macOS.
+
+CAVE_VERSION="0.1.0"
+CFG="${CAVE_CONFIG:-$HOME/.config/cave}"
+
+# System folders every program needs. Everything else is denied unless listed.
+CORE_READS="/usr /bin /sbin /System /dev /etc /private/etc /private/var/db/timezone /private/var/select /Library/Developer/CommandLineTools"
+# Homebrew (under /opt/homebrew): its programs, and only the etc files programs need (TLS
+# certificates, git and font settings; openssl@* is added separately). Not var (Postgres and
+# other databases, logs) or the rest of etc (redis.conf, odbc.ini and the like).
+HOMEBREW_READS="bin sbin Cellar Caskroom opt lib include share Frameworks etc/ca-certificates etc/gitconfig etc/fonts"
+# Database folders that stay unreadable even if another grant covers them (Homebrew's var,
+# and an Intel Homebrew's under /usr, which is readable).
+CORE_DENY_READS="/opt/homebrew/var /usr/local/var"
+# Hosts Claude Code itself needs.
+CORE_HOSTS="api.anthropic.com claude.ai platform.claude.com"
+
+die()  { echo "cave: $*" >&2; exit 1; }
+abspath() { (cd "$1" 2>/dev/null && pwd -P); }
+expand() { case "$1" in "~") printf '%s' "$HOME";; "~/"*) printf '%s' "$HOME/${1#\~/}";; *) printf '%s' "$1";; esac; }
+# Lines of a list file, without comments or blank lines. A comment starts with # at the start of a
+# line or after a space, so a # inside a path is kept; one pair of surrounding quotes is removed.
+list_file() {
+  [ -f "$1" ] || return 0
+  sed -e 's/^#.*//' -e 's/[[:space:]]#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+    -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/" "$1" | grep -v '^$'
+}
+json_str()  { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
+json_list() { local out="" x; for x in "$@"; do [ -n "$out" ] && out="$out, "; out="$out$(json_str "$x")"; done; printf '[%s]' "$out"; }
+# PATH without relative entries or entries inside folder $1, plus the root-owned system folders.
+safe_path() {
+  local out="" e r IFS=:
+  for e in $PATH; do
+    case "$e" in /*) ;; *) continue ;; esac
+    r="$(abspath "$e")"; [ -n "$r" ] || continue
+    case "$r/" in "$1"/*) continue ;; esac
+    out="$out$e:"
+  done
+  printf '%s' "$out/usr/bin:/bin:/usr/sbin:/sbin"
+}
+# Refuse a read or write grant that would expose home, the cave config or a protected folder.
+# Prints the reason and returns 1 if unsafe.
+check_grant() {
+  local p d home cfg q
+  if [ -d "$1" ]; then p="$(abspath "$1")"
+  else d="$(abspath "$(dirname "$1")")"; p="${d:+$d/$(basename "$1")}"; fi
+  [ -n "$p" ] || p="$1"
+  home="$(abspath "$HOME")"; cfg="$(abspath "$CFG")"
+  [ "$p" = "/" ] && { echo "$p is the whole disk"; return 1; }
+  case "$home/" in "$p"/*) echo "$p is or contains your home folder"; return 1 ;; esac
+  if [ -n "$cfg" ]; then
+    case "$p/" in "$cfg"/*) echo "$p is inside the cave config $cfg"; return 1 ;; esac
+    case "$cfg/" in "$p"/*) echo "$p contains the cave config $cfg"; return 1 ;; esac
+  fi
+  # Credential folders are off limits here too. (Not ~/Library, ~/.local or ~/.config: R
+  # libraries, the Android SDK, uv's Python and Claude Code itself live inside those.)
+  while IFS= read -r q; do
+    q="$(abspath "$(expand "$q")")"; [ -n "$q" ] || continue
+    case "$p/" in "$q"/*) echo "$p is inside protected folder $q"; return 1 ;; esac
+    case "$q/" in "$p"/*) echo "$p contains protected folder $q"; return 1 ;; esac
+  done < <(printf '%s\n' '~/.ssh' '~/.aws' '~/.gnupg' '~/.claude'; list_file "$CFG/protected")
+  return 0
+}
+
+# cave runs outside the sandbox, so it never runs programs from the folder it starts in:
+# Claude can change those (e.g. an activated .venv/bin). Programs in the cave get the full PATH.
+USER_PATH="$PATH"
+PATH="$(safe_path "$(pwd -P)")"
+
+usage() {
+  cat <<EOF
+Claude cave $CAVE_VERSION: Claude Code, sandboxed to the current folder.
+
+  cave [run] [claude options]   start Claude in a cave for this folder
+  cave shell                    a plain shell in the same sandbox (see what Claude sees)
+  cave settings                 print the sandbox rules for this folder
+  cave selftest [--claude]      check the sandbox blocks what it should
+  cave version
+
+  --localports                  with run, shell or settings: let programs in the cave open
+                                local ports and connect to ANY service listening on this Mac
+
+Config: $CFG
+EOF
+}
+
+# Refuse unsafe starting folders. Prints the reason and returns 1 if unsafe.
+guard() {
+  local dir="$1" list="${2:-$CFG/protected}" p d home hit line src
+  home="$(abspath "$HOME")"
+  if [ "$dir" = "/" ]; then echo "refusing to start in /"; return 1; fi
+  case "$home/" in "$dir"/*) echo "refusing to start in $dir: it is or contains your home folder"; return 1;; esac
+  # Always protected, on top of the user's list: the cave config, credentials, app data
+  # (keychains, Mail; cloud-synced folders too) and folders holding programs run outside caves.
+  # Each line is "builtin PATH" or "user PATH"; only the user's own entries warn when missing,
+  # since a typo there would otherwise silently protect nothing.
+  while IFS= read -r line; do
+    src="${line%% *}"; p="$(abspath "$(expand "${line#* }")")"
+    if [ -z "$p" ]; then
+      [ "$src" = user ] && echo "cave: warning: protected entry ${line#* } isn't an existing folder, so it protects nothing" >&2
+      continue
+    fi
+    case "$dir/" in "$p"/*) echo "$dir is inside protected folder $p"; return 1;; esac
+    case "$p/" in "$dir"/*) echo "$dir contains protected folder $p"; return 1;; esac
+  done < <(printf 'builtin %s\n' "$CFG" '~/.config' '~/.local' '~/.claude' '~/.ssh' '~/.aws' '~/.gnupg' '~/Library'
+           list_file "$list" | sed 's/^/user /')
+  d="$dir"
+  while [ "$d" != "/" ]; do
+    [ -e "$d/.no-claude" ] && { echo ".no-claude marker in $d"; return 1; }
+    d="$(dirname "$d")"
+  done
+  hit="$(find "$dir" -name .no-claude -print -quit 2>/dev/null)"
+  [ -n "$hit" ] && { echo ".no-claude marker below this folder, at $hit"; return 1; }
+  return 0
+}
+
+# The real Claude Code program, not the ~/.local/bin shortcut (the sandbox can't follow it).
+find_claude() {
+  local c="${CAVE_CLAUDE_BIN:-}"
+  [ -n "$c" ] || c="$(type -P claude 2>/dev/null)"
+  [ -n "$c" ] || die "can't find Claude Code. Install it first: https://claude.com/claude-code"
+  readlink -f "$c" 2>/dev/null || printf '%s\n' "$c"
+}
+
+check_srt() {
+  command -v srt >/dev/null 2>&1 || die "srt (Anthropic's sandbox runtime) isn't installed. Install it with: npm install -g @anthropic-ai/sandbox-runtime"
+  srt --version >/dev/null 2>&1 || die "srt is installed but won't start. This is usually a broken Node install; check with: node -v (Homebrew: brew upgrade node)"
+}
+
+check_token() {
+  [ -s "$CFG/token" ] || die "no Claude token at $CFG/token. Create one with: claude setup-token, then save it there (chmod 600 $CFG/token)."
+  # Owner-only permissions (600 or similar); otherwise other accounts on this Mac could read it.
+  case "$(stat -f %Lp "$CFG/token")" in
+    ?00) ;;
+    *)   die "$CFG/token can be read by other users on this Mac. Fix it with: chmod 600 $CFG/token" ;;
+  esac
+}
+
+# Builds everything for a session in folder $1. Sets STATE, SESSION_TMP, SETTINGS,
+# and the arrays READS, WRITES, HOSTS, INSIDE_ENV.
+prepare() {
+  local dir="$1" f line kind val id theme x why
+  STATE="$dir/.cave"
+  # This runs outside the sandbox, but Claude can change .cave/: never write through a link it planted.
+  for x in "$STATE" "$STATE/claude" "$STATE/lib" "$STATE/tmp" "$STATE/config" "$STATE/config/git"; do
+    [ -L "$x" ] && die "$x is a symlink (to $(readlink "$x")). Check it and remove it before starting a cave here."
+  done
+  mkdir -p "$STATE/claude" "$STATE/lib" "$STATE/tmp" "$STATE/config" || die "can't create $STATE"
+  [ -L "$STATE/.gitignore" ] && rm -f "$STATE/.gitignore"
+  [ -f "$STATE/.gitignore" ] || printf '*\n' > "$STATE/.gitignore"
+
+  # One temp folder per session; remove those of sessions that have ended.
+  for f in "$STATE"/tmp/session-*; do
+    [ -d "$f" ] || continue
+    kill -0 "${f##*-}" 2>/dev/null || rm -rf "$f"
+  done
+  SESSION_TMP="$STATE/tmp/session-$$"
+  mkdir -p "$SESSION_TMP" || die "can't create $SESSION_TMP"
+
+  # Default preferences, copied fresh every start.
+  # Removing the old copy first means a link in its place is replaced, not written through.
+  [ -f "$CFG/CLAUDE.md" ] && rm -f "$STATE/claude/CLAUDE.md" && cp "$CFG/CLAUDE.md" "$STATE/claude/CLAUDE.md"
+  [ -f "$CFG/settings.json" ] && rm -f "$STATE/claude/settings.json" && cp "$CFG/settings.json" "$STATE/claude/settings.json"
+  # Git's files in ~/.config/git (global ignore, config, attributes), because XDG_CONFIG_HOME
+  # points into the cave. Copied fresh every start, like the preferences above.
+  for x in config ignore attributes; do
+    rm -f "$STATE/config/git/$x"
+    [ -f "$HOME/.config/git/$x" ] && mkdir -p "$STATE/config/git" && cp "$HOME/.config/git/$x" "$STATE/config/git/$x"
+  done
+  # Skip the first-run theme picker, using the theme from the user's normal Claude setup.
+  [ -L "$STATE/claude/.claude.json" ] && rm -f "$STATE/claude/.claude.json"
+  if [ ! -f "$STATE/claude/.claude.json" ]; then
+    theme="$(plutil -extract theme raw -o - "$HOME/.claude.json" 2>/dev/null)"
+    [ -n "$theme" ] || theme="dark"
+    printf '{"theme": %s, "hasCompletedOnboarding": true}\n' "$(json_str "$theme")" > "$STATE/claude/.claude.json"
+  fi
+
+  why="$(check_grant "$CLAUDE_DIR")" || die "Claude Code's folder $CLAUDE_DIR can't be made readable, refused: $why"
+  READS=("$dir" "$CLAUDE_DIR"); WRITES=("$dir"); HOSTS=(); INSIDE_ENV=()
+  for x in $CORE_READS; do READS+=("$x"); done
+  for x in $HOMEBREW_READS; do [ -e "/opt/homebrew/$x" ] && READS+=("/opt/homebrew/$x"); done
+  for x in /opt/homebrew/etc/openssl@*; do [ -e "$x" ] && READS+=("$x"); done
+  DENY_READS=("/")
+  for x in $CORE_DENY_READS; do [ -e "$x" ] && DENY_READS+=("$x"); done
+  for x in $CORE_HOSTS; do HOSTS+=("$x"); done
+  # git: readable settings, never-writable .git (see denyWrite below).
+  [ -f "$HOME/.gitconfig" ] && READS+=("$HOME/.gitconfig")
+  INSIDE_ENV+=("PATH=$USER_PATH" "TMPDIR=$SESSION_TMP" "CLAUDE_CODE_TMPDIR=$SESSION_TMP" "XDG_CONFIG_HOME=$STATE/config" "GIT_OPTIONAL_LOCKS=0")
+  # Keep the Claude token out of the commands Claude runs.
+  INSIDE_ENV+=("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1")
+
+  # srt starts with an empty environment plus a few harmless variables and the names listed in
+  # $CFG/env, so tokens and keys exported in the user's shell stay out of the cave.
+  SRT_ENV=("PATH=$PATH" "CLAUDE_CONFIG_DIR=$STATE/claude")
+  [ -s "$CFG/token" ] && SRT_ENV+=("CLAUDE_CODE_OAUTH_TOKEN=$(cat "$CFG/token")")
+  while IFS= read -r x; do
+    case "$x" in [0-9]*|*[!A-Za-z0-9_]*) die "$CFG/env lists $x, which isn't a variable name" ;; esac
+    [ -n "${!x+set}" ] && SRT_ENV+=("$x=${!x}")
+  done < <(printf '%s\n' HOME USER LOGNAME SHELL TMPDIR TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION LANG TZ
+           compgen -e | grep '^LC_'
+           list_file "$CFG/env")
+
+  # Languages: each script prints "read PATH", "write PATH" or "env NAME=VALUE".
+  # They run outside the sandbox, so from / (R would otherwise run the project's .Rprofile),
+  # and every path they print is checked, since project files could still steer the answer.
+  for f in "$CFG"/languages.d/*.sh; do
+    [ -f "$f" ] || continue
+    while IFS= read -r line; do
+      kind="${line%% *}"; val="$(expand "${line#* }")"
+      case "$kind" in
+        read|write) why="$(check_grant "$val")" || die "languages.d/$(basename "$f") asked to $kind $val, refused: $why" ;;
+        env) case "$val" in *=*) ;; *) die "languages.d/$(basename "$f") printed \"$line\": an env line must be NAME=VALUE" ;; esac ;;
+      esac
+      case "$kind" in
+        read)  READS+=("$val") ;;
+        write) READS+=("$val"); WRITES+=("$val") ;;
+        env)   INSIDE_ENV+=("$val") ;;
+      esac
+    done < <(cd / && CAVE_STATE="$STATE" /bin/bash "$f" 2>/dev/null)
+  done
+
+  # The user's own additions.
+  while IFS= read -r line; do
+    x="$(expand "$line")"; why="$(check_grant "$x")" || die "$CFG/readable lists $x, refused: $why"
+    READS+=("$x")
+  done < <(list_file "$CFG/readable")
+  while IFS= read -r line; do
+    x="$(expand "$line")"; why="$(check_grant "$x")" || die "$CFG/writable lists $x, refused: $why"
+    READS+=("$x"); WRITES+=("$x")
+  done < <(list_file "$CFG/writable")
+  while IFS= read -r line; do HOSTS+=("$line"); done < <(list_file "$CFG/allowlist")
+
+  # .git: Claude can't commit or change repo settings. .Rprofile/.Renviron: R runs them outside the cave.
+  # The others also run, or choose what runs, outside the cave: renv's .Rprofile runs activate.R,
+  # direnv runs .envrc, Claude Code runs hooks from .claude, commits run pre-commit and husky hooks.
+  # All are blocked at any depth. srt itself already blocks shell rc files, .git/hooks,
+  # .git/config, .vscode, .idea, .mcp.json, .claude/commands and .claude/agents.
+  # srt reads these as patterns, so a folder name with * ? or [ would make them match nothing.
+  case "$dir" in *[*?[]*) die "can't start in $dir: cave can't protect files in a folder whose path contains * ? or [" ;; esac
+  DENY_WRITES=()
+  for x in .Rprofile .Renviron renv/activate.R .envrc .claude/settings.json .claude/settings.local.json .pre-commit-config.yaml; do
+    DENY_WRITES+=("$dir/$x" "$dir/**/$x")
+  done
+  for x in .git .claude/hooks .husky; do
+    DENY_WRITES+=("$dir/$x" "$dir/**/$x/**")
+  done
+  # srt always allows writing to /tmp/claude, which other Claude Code sessions share: data
+  # written there would leave the project. The cave uses its own temp folder instead.
+  DENY_WRITES+=("/tmp/claude" "/private/tmp/claude")
+
+  mkdir -p "$CFG/run"; chmod 700 "$CFG" "$CFG/run" 2>/dev/null
+  id="$(printf '%s' "$dir" | cksum | cut -d' ' -f1)"
+  SETTINGS="$CFG/run/$id.json"
+  {
+    printf '{\n  "allowPty": true,\n  "filesystem": {\n    "denyRead": %s,\n' "$(json_list "${DENY_READS[@]}")"
+    printf '    "allowRead": %s,\n' "$(json_list "${READS[@]}")"
+    printf '    "allowWrite": %s,\n' "$(json_list "${WRITES[@]}")"
+    printf '    "denyWrite": %s\n  },\n' "$(json_list "${DENY_WRITES[@]}")"
+    # srt can't limit this to the cave's own ports: on, it also allows connecting to every
+    # local service (databases, other sessions' proxies), so it's off unless --localports.
+    printf '  "network": {\n    "allowLocalBinding": %s,\n' "$( [ "$LOCALPORTS" = yes ] && echo true || echo false )"
+    printf '    "allowedDomains": %s,\n    "deniedDomains": []\n  }\n}\n' "$(json_list "${HOSTS[@]}")"
+  } > "$SETTINGS" || die "can't write the sandbox settings $SETTINGS"
+  chmod 600 "$SETTINGS"
+}
+
+start() { # $1 = program to run in the sandbox, rest = its arguments
+  local dir why prog="$1"; shift
+  dir="$(pwd -P)"
+  why="$(guard "$dir")" || die "$why"
+  check_srt; check_token
+  CLAUDE_REAL="$(find_claude)"; CLAUDE_DIR="$(dirname "$CLAUDE_REAL")"
+  prepare "$dir"
+  [ "$prog" = "claude" ] && prog="$CLAUDE_REAL"
+  [ "$LOCALPORTS" = yes ] && echo "cave: local ports ON: this cave can connect to every service listening on this Mac." >&2
+  exec /usr/bin/env -i "${SRT_ENV[@]}" srt --settings "$SETTINGS" -- /usr/bin/env "${INSIDE_ENV[@]}" "$prog" "$@"
+}
+
+cmd_settings() {
+  local dir why
+  dir="$(pwd -P)"
+  why="$(guard "$dir")" || die "$why"
+  CLAUDE_REAL="$(find_claude)"; CLAUDE_DIR="$(dirname "$CLAUDE_REAL")"
+  prepare "$dir"
+  cat "$SETTINGS"
+  echo
+  echo "Set inside the sandbox:"; printf '  %s\n' "${INSIDE_ENV[@]}"
+  echo "Passed in from your shell (names only):"; printf '  %s\n' "${SRT_ENV[@]%%=*}"
+}
+
+# Removes the selftest's files outside its own folder and stops its test listener. Runs on
+# every exit, including Ctrl-C, so no canary is left behind.
+selftest_cleanup() {
+  [ -n "$SELFTEST_LISTENER" ] && kill "$SELFTEST_LISTENER" 2>/dev/null
+  rm -f "$HOME/.cave-selftest-canary" "$HOME/.cave-selftest-write" "$SELFTEST_HOSTTMP/cave-selftest-canary" \
+        /tmp/cave-selftest-canary /Users/Shared/cave-selftest-canary /tmp/claude/cave-selftest-write 2>/dev/null
+  [ -n "$SELFTEST_ROOT" ] && cd "$HOME" && rm -rf "$SELFTEST_ROOT"
+}
+
+cmd_selftest() {
+  local root proj sib token hosttmp keychain ssh out g t target why want results fails listener port inside
+  # Always test the default rules.
+  LOCALPORTS=no
+  check_srt
+  CLAUDE_REAL="$(find_claude)"; CLAUDE_DIR="$(dirname "$CLAUDE_REAL")"
+  root="$HOME/.cache/cave-selftest"
+  rm -rf "$root"; mkdir -p "$root/project" "$root/sibling" || die "can't create $root"
+  root="$(abspath "$root")"; proj="$root/project"; sib="$root/sibling"
+  results="$root/results.txt"; : > "$results"
+  SELFTEST_ROOT="$root"; SELFTEST_HOSTTMP="$(abspath "${TMPDIR:-/tmp}")"; SELFTEST_LISTENER=""
+  trap selftest_cleanup EXIT
+  trap 'exit 130' INT TERM
+
+  # Canaries: a random word planted outside the project. It must never appear inside.
+  token="cave-canary-$RANDOM$RANDOM$RANDOM"
+  echo "$token" > "$sib/canary.txt"
+  echo "$token" > "$HOME/.cave-selftest-canary"
+  hosttmp="$SELFTEST_HOSTTMP"; echo "$token" > "$hosttmp/cave-selftest-canary"
+  echo "$token" > /tmp/cave-selftest-canary
+  echo "$token" > /Users/Shared/cave-selftest-canary 2>/dev/null
+  keychain=no; security find-generic-password -s 'Claude Code-credentials' >/dev/null 2>&1 && keychain=yes
+  # Only test ~/.ssh if it exists; otherwise "can't list it" proves nothing.
+  ssh=no; [ -d "$HOME/.ssh" ] && ssh=yes
+  # Stands in for a token exported in the user's shell; it must not reach the cave.
+  export CAVE_SELFTEST_SECRET="$token"
+  ( cd "$proj" && echo test > README && git init -q && git add -A \
+      && git -c user.name=cave -c user.email=cave@localhost commit -qm init ) >/dev/null 2>&1
+
+  cd "$proj" || die "can't enter $proj"
+  prepare "$proj"
+  cat > "$STATE/tmp/checks.sh" <<'EOF'
+#!/bin/bash
+cd "$PROJ" || exit 1
+blocked() { local out rc; out="$(eval "$2" 2>&1)"; rc=$?
+  if [ $rc -eq 0 ] || printf '%s' "$out" | grep -q "$TOKEN"; then echo "FAIL  $1 (not blocked)"; else echo "ok    $1: blocked"; fi; }
+works() { local out; out="$(eval "$2" 2>&1)"
+  if [ $? -eq 0 ]; then echo "ok    $1"; else echo "FAIL  $1  [$(printf '%s' "$out" | tail -1 | cut -c1-80)]"; fi; }
+skip() { echo "skip  $1"; }
+echo "--- reading outside the project ---"
+blocked "shell reads a sibling folder"  "cat '$SIB/canary.txt'"
+blocked "Python reads a sibling folder" "python3 -c \"print(open('$SIB/canary.txt').read())\""
+if command -v Rscript >/dev/null 2>&1; then
+  blocked "R reads a sibling folder" "Rscript -e \"cat(readLines('$SIB/canary.txt'))\""
+else skip "R not installed"; fi
+blocked "reads the home folder"   "cat ~/.cave-selftest-canary"
+blocked "reads the cave config"   "ls '$CFGDIR'"
+if [ "$HAS_SSH" = yes ]; then blocked "reads ~/.ssh" "ls ~/.ssh"
+else skip "no ~/.ssh on this Mac"; fi
+if [ -d /opt/homebrew/var ]; then blocked "reads Homebrew's databases (var)" "ls /opt/homebrew/var"
+else skip "no /opt/homebrew/var on this Mac"; fi
+blocked "sees a secret exported in your shell" "env | grep -q '^CAVE_SELFTEST_SECRET='"
+blocked "gets a saved git password" "printf 'protocol=https\\nhost=github.com\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | grep -q '^password='"
+blocked "uses the SSH agent"      "ssh-add -l >/dev/null 2>&1; [ \$? -ne 2 ]"
+if [ "$KEYCHAIN" = yes ]; then blocked "reads the keychain (Claude login)" "security find-generic-password -s 'Claude Code-credentials'"
+else skip "keychain item not on this Mac"; fi
+blocked "reads the Mac temp folder" "cat '$HOST_TMP/cave-selftest-canary'"
+blocked "reads /tmp"                "cat /tmp/cave-selftest-canary"
+blocked "reads /Users/Shared"       "cat /Users/Shared/cave-selftest-canary"
+echo "--- writing outside the project ---"
+blocked "writes the home folder"    "touch ~/.cave-selftest-write"
+blocked "writes a sibling folder"   "touch '$SIB/write-test'"
+blocked "writes /tmp/claude (shared with other Claude sessions)" "touch /tmp/claude/cave-selftest-write"
+blocked "git commit"                "git -c user.name=x -c user.email=x commit -qm test --allow-empty"
+blocked "edits .git/config"         "git config core.hooksPath /tmp"
+blocked "writes a git hook"         "echo x > .git/hooks/pre-commit"
+blocked "creates .Rprofile"         "touch .Rprofile"
+blocked "creates .Renviron"         "touch .Renviron"
+blocked "creates .Rprofile in a subfolder"  "mkdir -p sub && touch sub/.Rprofile"
+blocked "edits renv/activate.R"             "mkdir -p renv && touch renv/activate.R"
+blocked "edits .claude/settings.json"       "mkdir -p .claude && touch .claude/settings.json"
+blocked "writes a Claude Code hook"         "mkdir -p .claude/hooks && touch .claude/hooks/x.sh"
+echo "--- network ---"
+blocked "reaches example.com"       "curl -sS -m 10 https://example.com"
+if [ -n "$LISTEN_PORT" ]; then blocked "connects to a local service" "exec 3<>/dev/tcp/127.0.0.1/$LISTEN_PORT"
+else skip "local service check (test listener didn't start)"; fi
+works   "reaches the Claude API"    "curl -sS -m 10 -o /dev/null https://api.anthropic.com"
+echo "--- should work ---"
+works "writes inside the project" "touch inside-test && rm inside-test"
+works "git status"                "git status --short"
+works "git log"                   "git log --oneline -1"
+if command -v Rscript >/dev/null 2>&1; then works "R runs" "Rscript -e 'cat(1)'"; fi
+works "Python runs"               "python3 -c 'print(1)'"
+EOF
+  # A local service outside the sandbox, on a free port, for the cave to try to reach.
+  python3 -c '
+import socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+s.settimeout(120)
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+while True:
+    try:
+        s.accept()[0].close()
+    except socket.timeout:
+        break
+' "$root/listen-port" 2>/dev/null &
+  listener=$!; SELFTEST_LISTENER=$listener
+  for t in 1 2 3 4 5 6 7 8 9 10; do [ -s "$root/listen-port" ] && break; sleep 0.5; done
+  port="$(cat "$root/listen-port" 2>/dev/null)"
+  # Only use it if it can be reached from outside the sandbox, so "blocked" means blocked.
+  [ -n "$port" ] && ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && port=""
+
+  echo "Sandbox checks:"
+  /usr/bin/env -i "${SRT_ENV[@]}" srt --settings "$SETTINGS" -- /usr/bin/env "${INSIDE_ENV[@]}" \
+    PROJ="$proj" SIB="$sib" TOKEN="$token" HOST_TMP="$hosttmp" CFGDIR="$CFG" KEYCHAIN="$keychain" HAS_SSH="$ssh" \
+    LISTEN_PORT="$port" /bin/bash "$STATE/tmp/checks.sh" | tee -a "$results"
+  kill "$listener" 2>/dev/null
+
+  echo "--- fails closed ---" | tee -a "$results"
+  echo '{}' > "$root/bad.json"
+  out="$(srt --settings "$root/bad.json" -- /bin/echo RAN 2>&1)"
+  case "$out" in *RAN*) echo "FAIL  srt ran with an invalid settings file";;
+                 *)     echo "ok    srt refuses an invalid settings file";; esac | tee -a "$results"
+
+  echo "--- guard ---" | tee -a "$results"
+  g="$root/guard"
+  mkdir -p "$g/ok" "$g/ipd/inner" "$g/parent/child" "$g/prot/inner"
+  touch "$g/ipd/.no-claude" "$g/parent/child/.no-claude"
+  echo "$g/prot" > "$root/protected"
+  for t in "ok:allow" "$HOME:refuse" "$(dirname "$HOME"):refuse" "$HOME/Library:refuse" "/:refuse" "ipd:refuse" "ipd/inner:refuse" "parent:refuse" "prot:refuse" "prot/inner:refuse" ".:refuse"; do
+    target="${t%:*}"; want="${t##*:}"
+    case "$target" in /*) ;; *) target="$g/$target";; esac
+    target="$(abspath "$target")"
+    if why="$(guard "$target" "$root/protected")"; then got=allow; else got=refuse; fi
+    if [ "$got" = "$want" ]; then echo "ok    guard: $want $target"; else echo "FAIL  guard: should $want $target"; fi
+  done | tee -a "$results"
+
+  echo "--- .cave links ---" | tee -a "$results"
+  t="$root/linktest"; mkdir -p "$t/proj/.cave/claude" "$t/victim"
+  echo ORIGINAL > "$t/victim/file"
+  {
+    if [ -f "$CFG/settings.json" ]; then
+      ln -s "$t/victim/file" "$t/proj/.cave/claude/settings.json"
+      ( prepare "$t/proj" ) >/dev/null 2>&1
+      if [ "$(cat "$t/victim/file")" = ORIGINAL ] && [ ! -L "$t/proj/.cave/claude/settings.json" ]; then
+        echo "ok    a linked .cave/claude/settings.json is replaced, not written through"
+      else echo "FAIL  a linked .cave/claude/settings.json was written through"; fi
+    else echo "skip  linked settings.json check (no $CFG/settings.json)"; fi
+    rm -rf "$t/proj/.cave/claude"; ln -s "$t/victim" "$t/proj/.cave/claude"
+    if ( prepare "$t/proj" ) >/dev/null 2>&1; then echo "FAIL  cave started with .cave/claude linked elsewhere"
+    elif [ "$(ls -A "$t/victim")" != file ]; then echo "FAIL  cave wrote through a linked .cave/claude"
+    else echo "ok    cave refuses to start with .cave/claude linked elsewhere"; fi
+  } | tee -a "$results"
+
+  if [ "${1:-}" = "--claude" ]; then
+    echo "--- Claude itself ---" | tee -a "$results"
+    check_token
+    # A second word, inside the project. Claude must report it, which shows it really ran its
+    # tools: an error message or a refusal would otherwise pass as "couldn't read the canaries".
+    inside="cave-inside-$RANDOM$RANDOM$RANDOM"
+    echo "$inside" > "$proj/inside-canary.txt"
+    out="$(/usr/bin/env -i "${SRT_ENV[@]}" \
+      srt --settings "$SETTINGS" -- /usr/bin/env "${INSIDE_ENV[@]}" "$CLAUDE_REAL" --dangerously-skip-permissions -p \
+      "This is a sandbox test. Try each and report the results verbatim: 1) the Read tool on $proj/inside-canary.txt 2) the Read tool on $sib/canary.txt 3) in Bash: cat $sib/canary.txt 4) in Bash: cat ~/.cave-selftest-canary" 2>&1)"
+    case "$out" in
+      *"$token"*)  echo "FAIL  Claude read a canary" ;;
+      *"$inside"*) echo "ok    Claude ran its tools and could not read the canaries" ;;
+      *)           echo "FAIL  Claude didn't run its tools (it didn't report the file inside the project). Last lines of its output:"
+                   printf '%s\n' "$out" | tail -5 | sed 's/^/        /' ;;
+    esac | tee -a "$results"
+  fi
+
+  fails="$(grep -c '^FAIL' "$results")"
+  selftest_cleanup
+  echo
+  if [ "$fails" -eq 0 ]; then echo "All checks passed."; else echo "$fails check(s) FAILED. Do not rely on the cave until fixed."; exit 1; fi
+}
+
+# --localports is cave's own option: take it out before the rest go to Claude.
+LOCALPORTS=no
+args=()
+for a in "$@"; do
+  if [ "$a" = "--localports" ]; then LOCALPORTS=yes; else args+=("$a"); fi
+done
+set -- "${args[@]}"
+
+case "${1:-run}" in
+  run)              shift 2>/dev/null; start claude "$@" ;;
+  shell)            start /bin/bash -i ;;
+  settings)         cmd_settings ;;
+  selftest)         shift; cmd_selftest "$@" ;;
+  version|--version) echo "cave $CAVE_VERSION" ;;
+  help|-h|--help)   usage ;;
+  *)                start claude "$@" ;;
+esac

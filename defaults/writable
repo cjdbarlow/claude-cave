@@ -1,0 +1,2 @@
+# Extra paths Claude may read and write. One per line; ~ is allowed.
+# Anything here can be changed by Claude; avoid folders holding programs you run yourself.

@@ -1,0 +1,2 @@
+# Extra websites Claude may reach, one domain per line (e.g. github.com).
+# The Claude API is always allowed. Everything else is blocked.

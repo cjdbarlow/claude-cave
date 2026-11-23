@@ -1,0 +1,4 @@
+# Folders a cave must never start in, inside, or above. One per line; ~ is allowed.
+# You can also drop an empty file named .no-claude into any folder for the same effect.
+# Example:
+# ~/Documents/Super Secret Data

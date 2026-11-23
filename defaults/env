@@ -1,0 +1,10 @@
+# Extra environment variables passed into the cave: one NAME per line, not its value.
+# Everything else exported in your shell is removed, so tokens and keys stay out of the cave.
+# Always passed: HOME USER LOGNAME SHELL PATH TMPDIR TERM COLORTERM TERM_PROGRAM
+# TERM_PROGRAM_VERSION LANG LC_* TZ (TMPDIR is then replaced with the cave's own).
+# Anything listed here can be read by Claude; never list tokens, keys or passwords.
+# Behind a network proxy, list HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY.
+# Examples:
+# JAVA_HOME
+# RETICULATE_PYTHON
+# QUARTO_PYTHON
