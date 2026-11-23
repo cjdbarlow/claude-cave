@@ -1,6 +1,5 @@
+<img src="cc.jpg" alt="Claude Cave logo: a small robot in a cave, watching shadows of files on the wall" align="left" width="160">
 # Claude Cave
-
-
 
 macOS helper tool to run Claude Code sandboxed to the current folder. This is built for working with confidential data, or on devices containing confidential data. The cave lets:
 
