@@ -11,5 +11,8 @@ tinytex="$HOME/Library/TinyTeX"
 [ -d "$tinytex" ] && echo "read $(cd "$tinytex" && pwd -P)"
 # MacTeX keeps TeX Live in /usr/local/texlive (readable with /usr) and its links in /Library/TeX.
 [ -d /Library/TeX ] && echo "read /Library/TeX"
+# LuaLaTeX scans the font folders whenever it builds its font list, and stops with a fatal error
+# if it can't read one (seen in a real cave). They hold fonts, not data.
+for d in "$HOME/Library/Fonts" /Library/Fonts; do [ -d "$d" ] && echo "read $d"; done
 echo "env TEXMFVAR=$CAVE_STATE/texmf-var"
 echo "env TEXMFCONFIG=$CAVE_STATE/texmf-config"

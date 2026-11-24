@@ -22,3 +22,6 @@ echo "env RENV_PATHS_SANDBOX=$CAVE_STATE/renv-sandbox"
 # renv's lock watchdog needs a local port; without --localports it tries 2000 ports first, which
 # adds about 15 seconds to every R start. renv still clears abandoned locks without it.
 echo "env RENV_WATCHDOG_ENABLED=FALSE"
+# R's Cairo graphics (svg(), png(type = "cairo"), SVG figures in Quarto's Typst output) load
+# libraries from XQuartz in /opt/X11. Program libraries, not data.
+[ -d /opt/X11 ] && echo "read /opt/X11"
