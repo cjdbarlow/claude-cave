@@ -110,47 +110,48 @@ You can see which ports are running on your system with: `sudo lsof -nP -iTCP -s
 
 All in `~/.config/cave/`.
 
-| File                         | Purpose                                                                                                          |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `protected`                  | Folders a cave must never start in, inside or above                                                              |
-| `readable`, `writable`       | Extra paths Claude may read, or read and write                                                                   |
-| `allowlist`                  | Extra websites Claude may reach                                                                                  |
-| `env`                        | Names of extra environment variables passed into the cave. All others from your shell are removed                |
-| `CLAUDE.md`, `settings.json` | Instructions and Claude Code settings loaded into every cave, fresh each start                                   |
-| `languages.d/*.sh`           | One file per language (below). To disable one, rename it to end in `.off` (e.g. `python.off` or `python.sh.off`) |
-| `token`                      | Your Claude token                                                                                                |
+|             File             |                                         Purpose                                         |
+| ---------------------------- | --------------------------------------------------------------------------------------- |
+| `protected`                  | Folders a cave must never start in, inside or above                                     |
+| `readable`, `writable`       | Extra paths Claude may read, or read and write                                          |
+| `allowlist`                  | Extra websites Claude may reach                                                         |
+| `env`                        | Names of extra environment variables passed into the cave (everything else is stripped) |
+| `CLAUDE.md`, `settings.json` | Instructions and Claude Code settings loaded into the cave on start                     |
+| `languages.d/*.sh`           | One file per language                                                                   |
+| `token`                      | Your Claude token                                                                       |
 
 Install and run from elsewhere with `CAVE_CONFIG` (config folder), `CAVE_BIN` (where `install.sh` puts `cave`) and `CAVE_CLAUDE_BIN` (which Claude Code to run).
 
 
-|   Property  |                                                             Default Configuration                                                             |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Read        | Project and system folders, Claude Code, Apple's developer tools, installed languages, package libraries, `~/.gitconfig`, and `~/.config/git` |
-| Write       | The project only (plus `~/.dart-tool` if Flutter is installed)                                                                                |
-| Never write | Files that run, or choose what runs, outside the cave, at any depth in the project                                                            |
-| Network     | Claude API only                                                                                                                               |
-| Environment | Only a few variables from your shell, plus any listed in `env`. Temp folder, `XDG_CONFIG_HOME` and language caches point into `.cave/`        |
-| Packages    | Cannot install                                                                                                                                |
+|   Property  |                                                                                                                                                                     Defaults                                                                                                                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Read        | Project and system folders (including the `/etc` and `/var` links, homebrew programs (but not settings or databases)), Claude Code, Apple's developer tools, installed languages and their package libraries, Quarto, TeX, fonts (`~/Library/Fonts`, `/Library/Fonts`), XQuartz (`/opt/X11`, for R graphics), `~/.gitconfig` and `~/.config/git` |
+| Write       | The project only (plus `~/.dart-tool` if Flutter is installed)                                                                                                                                                                                                                                                                                   |
+| Never write | Files that run, or choose what runs, outside the cave, at any depth in the project                                                                                                                                                                                                                                                               |
+| Network     | Claude API only                                                                                                                                                                                                                                                                                                                                  |
+| Environment | Only a few variables from your shell, plus any listed in `env`.                                                                                                                                                                                                                                                                                  |
+| Packages    | Cannot install                                                                                                                                                                                                                                                                                                                                   |
 
 ### Tested Languages
 
-Each file in `languages.d/` is a small script that prints what its language needs, looked up fresh at every start: `read PATH`, `write PATH` or `env NAME=VALUE`. Add your own the same way. The scripts run outside the sandbox at each start, from `/`. They receive `CAVE_STATE` (the project's `.cave` folder). `write` implies `read`, and other lines are ignored. A path that would expose your home folder, the cave config or a protected folder stops the cave from starting.
+Each file in `languages.d/` is a small script that lists what is needed by that language to make it usable, run when the cave starts.
+Some features may be disabled. All of this is a tradeoff between security and convenience.
+I have strived for conservative defaults.
 
-| Language                | Status (macOS)                                                                         |
-| ----------------------- | -------------------------------------------------------------------------------------- |
-| R                       | Works                                                                                  |
-| Python                  | Works                                                                                  |
-| Java                    | Works (compile, run; builds with dependencies untested)                                |
-| Rust                    | Works (compile, build, test; builds with dependencies untested)                        |
-| Flutter / Dart          | Edit code only by default; commands need opt-in*                                       |
-| Quarto                  | Untested. R chunks should work; Python chunks and `quarto preview` need `--localports` |
-| JavaScript (Node, Deno) | Untested. Run `npm install` yourself, outside the cave                                 |
-| TeX (TinyTeX, MacTeX)   | Untested. Install missing LaTeX packages yourself, outside the cave (`tlmgr install`)  |
-| Jupyter                 | Untested. Kernels need `--localports`                                                  |
-| Apple developer tools   | Read only, for linking (see Known issues)                                              |
-| Swift                   | Nope                                                                                   |
+|         Language        |                                                              Status (macOS)                                                             |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| R                       | Works                                                                                                                                   |
+| Python                  | Works                                                                                                                                   |
+| Java                    | Works* (builds with dependencies untested)                                                                                              |
+| Rust                    | Works* (builds with dependencies untested)                                                                                              |
+| Flutter / Dart          | Nope (writes its SDK folder (`bin/cache`) on every run)                                                                                 |
+| Quarto                  | Check renders work (`--to gfm`, `pdf`, `typst`) with R chunks. Render HTML, and documents with Python chunks, yourself outside the cave |
+| JavaScript (Node, Deno) | Works (`node`, `npm run`). Run `npm install` yourself, outside the cave                                                                 |
+| TeX (TinyTeX, MacTeX)   | Works (PDF through Quarto). Install missing LaTeX packages yourself, outside the cave (`tlmgr install`)                                 |
+| Jupyter                 | Works with `--localports` (e.g. `jupyter execute`); not through Quarto                                                                  |
+| Apple developer tools   | Nope (read only)                                                                                                                        |
+| Swift                   | Nope                                                                                                                                    |
 
-**NB:** Flutter writes into its own SDK folder (`bin/cache`) every time it runs, and that folder also holds the `flutter` and `dart` programs you run outside the cave. So by default the cave can't write there, and `flutter` and `dart` commands fail inside it.
 
 ## Known issues
 

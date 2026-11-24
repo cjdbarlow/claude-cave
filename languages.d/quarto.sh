@@ -4,8 +4,12 @@
 # Not readable: ~/Library/Application Support/quarto, which can hold `quarto publish` account
 # tokens, and ~/Library/Caches/quarto. Quarto always uses these on macOS; it can't be pointed
 # elsewhere.
-# R chunks run through R (see r.sh). Python chunks need a Jupyter kernel, which talks over local
-# ports, as does `quarto preview`: start the cave with --localports for those.
+# R chunks run through R (see r.sh). Python chunks don't render in a cave: Quarto's Jupyter
+# helper always writes its log to ~/Library/Application Support/quarto/logs and its kernel
+# connection files to ~/Library/Caches/quarto/jt (tested). Both stay blocked on purpose: a link
+# planted in place of the log would make your own later renders append text to any file, and
+# the connection files lead to kernels running outside the cave. `quarto preview` needs
+# --localports.
 # PDF output uses TeX (see tex.sh); Quarto finds TinyTeX at ~/Library/TinyTeX.
 # HTML output doesn't render in a cave: Quarto always opens its Sass cache in
 # ~/Library/Caches/quarto/sass. That stays blocked on purpose: with write access, a planted link
