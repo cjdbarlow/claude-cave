@@ -1,0 +1,9 @@
+# This lists your own 'instruction' markdown files
+# These will be appended to the cave's CLAUDE.md on start
+# - Use one full path per line (starting with / or ~/)
+# - Only .md files are used
+# - If you keep instructions outside of the project, then  you can supply a dynamic folder name
+#   by using {folder} or {parent} in the path.
+# Examples:
+# ~/.claude/CLAUDE.md
+# ~/notes/claude/{parent}/{folder}.md

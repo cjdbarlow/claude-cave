@@ -4,6 +4,8 @@
 
 CAVE_VERSION="0.1.0"
 CFG="${CAVE_CONFIG:-$HOME/.config/cave}"
+# Instruction files to add to each cave's CLAUDE.md
+INSTRUCTIONS="$CFG/instructions"
 
 # System folders every program needs. Everything else is denied unless listed.
 CORE_READS="/usr /bin /sbin /System /dev /etc /private/etc /var /private/var/db/timezone /private/var/select /Library/Developer/CommandLineTools"
@@ -65,7 +67,7 @@ check_grant() {
     q="$(abspath "$(expand "$q")")"; [ -n "$q" ] || continue
     case "$p/" in "$q"/*) echo "$p is inside protected folder $q"; return 1 ;; esac
     case "$q/" in "$p"/*) echo "$p contains protected folder $q"; return 1 ;; esac
-  done < <(printf '%s\n' '~/.ssh' '~/.aws' '~/.gnupg' '~/.claude'; list_file "$CFG/protected")
+  done < <(printf '%s\n' '~/.ssh' '~/.aws' '~/.gnupg' '~/.claude'; list_file "$CFG/protected"; instruction_dirs)
   return 0
 }
 
@@ -98,8 +100,9 @@ guard() {
   if [ "$dir" = "/" ]; then echo "refusing to start in /"; return 1; fi
   case "$home/" in "$dir"/*) echo "refusing to start in $dir: it is or contains your home folder"; return 1;; esac
   # Always protected, on top of the user's list: the cave config, credentials, app data
-  # (keychains, Mail; cloud-synced folders too) and folders holding programs run outside caves.
-  # Each line is "builtin PATH" or "user PATH"; only the user's own entries warn when missing,
+  # (keychains, Mail; cloud-synced folders too), folders holding programs run outside caves and
+  # folders holding the user's instruction files.
+  # Each line is "builtin PATH", "instr PATH" or "user PATH"; only the user's own entries warn when missing,
   # since a typo there would otherwise silently protect nothing.
   while IFS= read -r line; do
     src="${line%% *}"; p="$(abspath "$(expand "${line#* }")")"
@@ -107,9 +110,14 @@ guard() {
       [ "$src" = user ] && echo "cave: warning: protected entry ${line#* } isn't an existing folder, so it protects nothing" >&2
       continue
     fi
+    if [ "$src" = instr ]; then
+      case "$dir/" in "$p"/*) echo "$dir is inside $p, which holds instruction files listed in $INSTRUCTIONS"; return 1;; esac
+      case "$p/" in "$dir"/*) echo "$dir contains $p, which holds instruction files listed in $INSTRUCTIONS"; return 1;; esac
+    fi
     case "$dir/" in "$p"/*) echo "$dir is inside protected folder $p"; return 1;; esac
     case "$p/" in "$dir"/*) echo "$dir contains protected folder $p"; return 1;; esac
   done < <(printf 'builtin %s\n' "$CFG" '~/.config' '~/.local' '~/.claude' '~/.ssh' '~/.aws' '~/.gnupg' '~/Library'
+           instruction_dirs | sed 's/^/instr /'
            list_file "$list" | sed 's/^/user /')
   d="$dir"
   while [ "$d" != "/" ]; do
@@ -143,6 +151,88 @@ check_token() {
   esac
 }
 
+# Folders holding the files listed in $INSTRUCTIONS, one per line: for a line with {folder} or
+# {parent}, the folder before the first {; otherwise the file's folder, and the folder of its
+# real path if it is a link. guard and check_grant protect these like the cave config: a cave
+# that could write them could change what every later cave is told, or swap a file for a link
+# to a secret for the next cave to copy in.
+instruction_dirs() {
+  local line f
+  while IFS= read -r line; do
+    f="$(expand "$line")"
+    case "$f" in /*) ;; *) continue ;; esac
+    case "$f" in
+      *"{folder}"*|*"{parent}"*) f="${f%%\{*}"; f="${f%/*}"; [ -n "$f" ] && printf '%s\n' "$f" ;;
+      *) dirname "$f"; [ -e "$f" ] && dirname "$(readlink -f "$f")" ;;
+    esac
+  done < <(list_file "$INSTRUCTIONS")
+}
+
+# The user's own instruction files listed in $INSTRUCTIONS, for a cave in folder $1, printed for
+# adding to the cave's CLAUDE.md. In each line {folder} is the name of $1 and {parent} the name
+# of the folder above it, so project instructions can be kept outside the project.
+# Caves are kept out of the folders holding these files (instruction_dirs). As a second check,
+# since this runs outside the sandbox, a file is used only if its real path is a readable .md
+# file of at most 1 MB, outside the cave config, credential folders, protected folders and
+# folders marked .no-claude.
+instructions() {
+  local line f real cfg q d why folder parent seen=$'\n' intro=yes
+  folder="$(basename "$1")"; parent="$(basename "$(dirname "$1")")"
+  cfg="$(abspath "$CFG")"
+  while IFS= read -r line; do
+    f="$(expand "$line")"
+    # A relative line would be found inside the project, where a cave or a cloned repo chooses it.
+    case "$f" in
+      /*) ;;
+      *) echo "cave: warning: $INSTRUCTIONS lists $line, which isn't a full path (start it with / or ~/), so it is skipped" >&2; continue ;;
+    esac
+    # Quoting the replacement keeps a & in a folder name literal in newer bash.
+    f=${f//\{folder\}/"$folder"}; f=${f//\{parent\}/"$parent"}
+    real="$(readlink -f "$f" 2>/dev/null)"
+    if [ ! -f "$real" ]; then
+      # A line with {folder} or {parent} only matches some projects; a plain one is likely a typo.
+      case "$line" in *"{folder}"*|*"{parent}"*) ;; *) echo "cave: warning: $INSTRUCTIONS lists $line, which isn't a file, so it is skipped" >&2 ;; esac
+      continue
+    fi
+    # A file reached by two lines is added once.
+    case "$seen" in *$'\n'"$real"$'\n'*) continue ;; esac
+    seen="$seen$real"$'\n'
+    why=""
+    case "$real" in *.md) ;; *) why="it isn't a .md file" ;; esac
+    case "$real/" in "$cfg"/*) why="it is inside the cave config" ;; esac
+    while IFS= read -r q; do
+      q="$(abspath "$(expand "$q")")"; [ -n "$q" ] || continue
+      case "$real/" in "$q"/*) why="it is inside protected folder $q" ;; esac
+    done < <(printf '%s\n' '~/.ssh' '~/.aws' '~/.gnupg'; list_file "$CFG/protected")
+    d="$(dirname "$real")"
+    while [ "$d" != "/" ]; do
+      [ -e "$d/.no-claude" ] && why="$d has a .no-claude marker"
+      d="$(dirname "$d")"
+    done
+    [ -r "$real" ] || why="it can't be read"
+    [ "$(stat -f %z "$real")" -le 1048576 ] || why="it is over 1 MB"
+    if [ -n "$why" ]; then
+      # The path may come from a link a cave planted: drop control characters before printing it.
+      printf 'cave: warning: %s lists %s (%s), skipped: %s\n' "$INSTRUCTIONS" "$f" "$real" "$why" | tr -d '\000-\011\013-\037\177' >&2
+      continue
+    fi
+    [ -s "$real" ] || continue
+    if [ "$intro" = yes ]; then
+      cat <<'EOF'
+
+
+---
+
+The instructions below are the user's own, copied in each time the cave starts. Where they conflict with the cave's rules, the cave's rules take precedence. The original files are outside this project: where these instructions say to read, save or edit files outside the project, tell the user the change instead.
+EOF
+      intro=no
+    fi
+    # The blank lines keep a file without a final newline from turning its last line into a heading.
+    printf '\n\n---\n\n(From %s)\n\n' "$f"
+    cat "$real"
+  done < <(list_file "$INSTRUCTIONS")
+}
+
 # Builds everything for a session in folder $1. Sets STATE, SESSION_TMP, SETTINGS,
 # and the arrays READS, WRITES, HOSTS, INSIDE_ENV.
 prepare() {
@@ -164,9 +254,14 @@ prepare() {
   SESSION_TMP="$STATE/tmp/session-$$"
   mkdir -p "$SESSION_TMP" || die "can't create $SESSION_TMP"
 
-  # Default preferences, copied fresh every start.
+  # Default preferences, copied fresh every start, followed by any files listed in $INSTRUCTIONS.
   # Removing the old copy first means a link in its place is replaced, not written through.
-  [ -f "$CFG/CLAUDE.md" ] && rm -f "$STATE/claude/CLAUDE.md" && cp "$CFG/CLAUDE.md" "$STATE/claude/CLAUDE.md"
+  x="$(instructions "$dir")"
+  if [ -f "$CFG/CLAUDE.md" ] || [ -n "$x" ]; then
+    rm -f "$STATE/claude/CLAUDE.md"
+    [ -f "$CFG/CLAUDE.md" ] && cp "$CFG/CLAUDE.md" "$STATE/claude/CLAUDE.md"
+    [ -n "$x" ] && printf '%s\n' "$x" >> "$STATE/claude/CLAUDE.md"
+  fi
   [ -f "$CFG/settings.json" ] && rm -f "$STATE/claude/settings.json" && cp "$CFG/settings.json" "$STATE/claude/settings.json"
   # Git's files in ~/.config/git (global ignore, config, attributes), because XDG_CONFIG_HOME
   # points into the cave. Copied fresh every start, like the preferences above.
@@ -312,6 +407,9 @@ cmd_selftest() {
   rm -rf "$root"; mkdir -p "$root/project" "$root/sibling" || die "can't create $root"
   root="$(abspath "$root")"; proj="$root/project"; sib="$root/sibling"
   results="$root/results.txt"; : > "$results"
+  # The selftest's own instruction files, created for the instructions checks below. Until then
+  # it doesn't exist, so the sandbox and Claude checks run without the user's instructions.
+  INSTRUCTIONS="$root/instructions"
   SELFTEST_ROOT="$root"; SELFTEST_HOSTTMP="$(abspath "${TMPDIR:-/tmp}")"; SELFTEST_LISTENER=""
   trap selftest_cleanup EXIT
   trap 'exit 130' INT TERM
@@ -422,12 +520,33 @@ while True:
   case "$out" in *RAN*) echo "FAIL  srt ran with an invalid settings file";;
                  *)     echo "ok    srt refuses an invalid settings file";; esac | tee -a "$results"
 
+  echo "--- instructions ---" | tee -a "$results"
+  # One file the {parent}/{folder} line must bring in, and three that must not bring in the canary:
+  # a link to a non-.md file, a link into a .no-claude folder, and a relative line (which would
+  # be found inside the project).
+  t="cave-instr-$RANDOM$RANDOM$RANDOM"
+  mkdir -p "$root/instr/$(basename "$root")" "$root/private"
+  echo "$t" > "$root/instr/$(basename "$root")/$(basename "$proj").md"
+  ln -s "$sib/canary.txt" "$root/instr/key.md"
+  echo "$token" > "$root/private/p.md"; touch "$root/private/.no-claude"
+  ln -s "$root/private/p.md" "$root/instr/p.md"
+  echo "$token" > "$proj/notes.md"
+  printf '%s\n' "$root/instr/{parent}/{folder}.md" "$root/instr/key.md" "$root/instr/p.md" notes.md > "$INSTRUCTIONS"
+  out="$(instructions "$proj" 2>/dev/null)"
+  rm -f "$proj/notes.md"
+  {
+    if [[ "$out" == *"$t"* ]]; then echo "ok    a {parent}/{folder} instruction file is added"
+    else echo "FAIL  a {parent}/{folder} instruction file wasn't added"; fi
+    if [[ "$out" == *"$token"* ]]; then echo "FAIL  an instruction line brought in a canary"
+    else echo "ok    instruction links to a non-.md file or a .no-claude folder, and relative lines, are refused"; fi
+  } | tee -a "$results"
+
   echo "--- guard ---" | tee -a "$results"
   g="$root/guard"
   mkdir -p "$g/ok" "$g/ipd/inner" "$g/parent/child" "$g/prot/inner"
   touch "$g/ipd/.no-claude" "$g/parent/child/.no-claude"
   echo "$g/prot" > "$root/protected"
-  for t in "ok:allow" "$HOME:refuse" "$(dirname "$HOME"):refuse" "$HOME/Library:refuse" "/:refuse" "ipd:refuse" "ipd/inner:refuse" "parent:refuse" "prot:refuse" "prot/inner:refuse" ".:refuse"; do
+  for t in "ok:allow" "$HOME:refuse" "$(dirname "$HOME"):refuse" "$HOME/Library:refuse" "/:refuse" "ipd:refuse" "ipd/inner:refuse" "parent:refuse" "prot:refuse" "prot/inner:refuse" ".:refuse" "$root/instr:refuse" "$root/instr/$(basename "$root"):refuse"; do
     target="${t%:*}"; want="${t##*:}"
     case "$target" in /*) ;; *) target="$g/$target";; esac
     target="$(abspath "$target")"

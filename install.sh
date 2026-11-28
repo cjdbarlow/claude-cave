@@ -11,7 +11,7 @@ cp "$here/bin/cave" "$BIN/cave"
 chmod +x "$BIN/cave"
 
 # Your own lists and settings: installed once, never replaced.
-for f in protected readable writable allowlist env settings.json; do
+for f in protected readable writable allowlist env instructions settings.json; do
   [ -e "$CFG/$f" ] || cp "$here/defaults/$f" "$CFG/$f"
 done
 
